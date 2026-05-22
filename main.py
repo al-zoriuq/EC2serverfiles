@@ -1,9 +1,9 @@
 """
-Servidor Puente SSE — ESP32 SIM7670G <-> AWS EC2
-================================================
+Servidor Puente SSE Bidireccional — ESP32 SIM7670G <-> AWS EC2
+==============================================================
 Flujo:
-  ESP32-Emisor  →  POST /publish       →  Encola el mensaje
-  ESP32-Receptor →  GET  /subscribe    →  Recibe el mensaje via SSE
+  Cualquier ESP32  →  POST /publish        →  Encola en queue[target_id]
+  Cualquier ESP32  →  GET  /subscribe?device_id=X  →  Lee de queue[X] via SSE
 """
 
 import asyncio
@@ -13,11 +13,10 @@ import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, Request, HTTPException, Header
+from fastapi import FastAPI, Request, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-# ─── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -25,132 +24,120 @@ logging.basicConfig(
 )
 log = logging.getLogger("bridge")
 
-# ─── Estado en memoria ────────────────────────────────────────────────────────
-# Cola compartida: el publicador deposita, el suscriptor consume.
-# maxsize=50 evita que un emisor muy rápido llene la RAM si el receptor se cae.
-message_queue: asyncio.Queue = asyncio.Queue(maxsize=50)
-
-# Timestamp del último contacto de cada rol (para monitoreo)
-last_seen: dict[str, float] = {"publisher": 0.0, "subscriber": 0.0}
+# ── Una cola por dispositivo destino ─────────────────────────────────────────
+QUEUE_MAXSIZE = 50
+queues: dict[str, asyncio.Queue] = {}
+last_seen: dict[str, float] = {}
 
 
-# ─── Modelos ──────────────────────────────────────────────────────────────────
+def get_or_create_queue(device_id: str) -> asyncio.Queue:
+    if device_id not in queues:
+        queues[device_id] = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
+        log.info(f"📬 Cola creada para dispositivo '{device_id}'")
+    return queues[device_id]
+
+
 class Message(BaseModel):
-    device_id: str          # Identificador de la ESP32 emisora
-    payload: str            # Contenido del mensaje (texto libre o JSON serializado)
-    timestamp: Optional[float] = None  # Epoch seconds; se rellena en servidor si omitido
+    device_id: str           # Quién envía
+    target_id: str           # ← NUEVO: a quién va dirigido el mensaje
+    payload: str
+    timestamp: Optional[float] = None
 
 
-# ─── Lifespan (inicio/cierre limpio) ─────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    log.info("🚀 Servidor puente iniciado — esperando conexiones ESP32")
+    log.info("🚀 Servidor puente bidireccional iniciado")
     yield
     log.info("🛑 Servidor puente detenido")
 
 
-# ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ESP32 SSE Bridge", lifespan=lifespan)
+app = FastAPI(title="ESP32 SSE Bridge — Bidireccional", lifespan=lifespan)
 
 
-# ─── Endpoint 1: Publicar mensaje (ESP32 Emisora) ─────────────────────────────
 @app.post("/publish", status_code=202)
 async def publish(msg: Message, request: Request):
-    """
-    La ESP32 emisora hace POST aquí con su payload.
-    El servidor lo encola para que el suscriptor lo consuma.
-    """
-    last_seen["publisher"] = time.time()
     client_ip = request.client.host if request.client else "desconocido"
+    last_seen[msg.device_id] = time.time()
 
     if msg.timestamp is None:
         msg.timestamp = time.time()
 
+    # Enrutar a la cola del DESTINATARIO, no del emisor
+    queue = get_or_create_queue(msg.target_id)
+
     try:
-        # put_nowait: no bloquea. Si la cola está llena, descarta el mensaje
-        # más antiguo antes de insertar (estrategia LIFO-drop para LTE)
-        if message_queue.full():
+        if queue.full():
             try:
-                dropped = message_queue.get_nowait()
-                log.warning(f"⚠️  Cola llena — descartando mensaje antiguo: {dropped}")
+                dropped = queue.get_nowait()
+                log.warning(f"⚠️  Cola '{msg.target_id}' llena — descartando: {dropped}")
             except asyncio.QueueEmpty:
                 pass
-        message_queue.put_nowait(msg.dict())
+        queue.put_nowait(msg.dict())
     except Exception as e:
         log.error(f"Error al encolar: {e}")
-        raise HTTPException(status_code=500, detail="Error interno al encolar mensaje")
+        raise HTTPException(status_code=500, detail="Error interno al encolar")
 
-    log.info(f"📨 Mensaje recibido de {msg.device_id} ({client_ip}) → '{msg.payload[:60]}'")
-    return {"status": "queued", "queue_size": message_queue.qsize()}
+    log.info(
+        f"📨 {msg.device_id} → {msg.target_id} ({client_ip}): '{msg.payload[:60]}'"
+    )
+    return {
+        "status": "queued",
+        "target": msg.target_id,
+        "queue_size": queue.qsize(),
+    }
 
 
-# ─── Endpoint 2: Suscribirse al stream SSE (ESP32 Receptora) ─────────────────
 @app.get("/subscribe")
-async def subscribe(request: Request):
+async def subscribe(
+    request: Request,
+    device_id: str = Query(..., description="ID del dispositivo suscriptor"),
+):
     """
-    La ESP32 receptora mantiene este GET abierto.
-    El servidor envía:
-      - Un evento SSE cada vez que hay un mensaje en la cola.
-      - Un comentario ': keep-alive\\n\\n' cada 20 s para evitar que la
-        operadora celular cierre la conexión TCP inactiva.
+    Cada ESP32 se suscribe a SU PROPIA cola usando su device_id.
+    Mantiene la conexión abierta recibiendo mensajes que otros le envíen.
     """
-    last_seen["subscriber"] = time.time()
+    last_seen[device_id] = time.time()
     client_ip = request.client.host if request.client else "desconocido"
-    log.info(f"📡 Suscriptor conectado desde {client_ip}")
+    log.info(f"📡 '{device_id}' suscrito desde {client_ip}")
+
+    queue = get_or_create_queue(device_id)
 
     async def event_generator():
-        """
-        Generador asíncrono que combina dos fuentes:
-          1. Mensajes reales de la cola.
-          2. Keep-alive periódico (~20 s) para redes celulares.
-
-        El truco es usar asyncio.wait_for con timeout corto para no
-        bloquear el keep-alive mientras esperamos un mensaje nuevo.
-        """
-        KEEPALIVE_INTERVAL = 20   # segundos entre pings (< 30 s para LTE)
-        POLL_TIMEOUT = 5           # timeout por ciclo de espera en la cola
+        KEEPALIVE_INTERVAL = 20
+        POLL_TIMEOUT = 25   # ligeramente > keep-alive para garantizar el ping
 
         try:
             while True:
-                # Verificar si el cliente desconectó (importante en redes móviles)
                 if await request.is_disconnected():
-                    log.info(f"🔌 Suscriptor {client_ip} desconectado (detectado en servidor)")
+                    log.info(f"🔌 '{device_id}' desconectado")
                     break
 
                 try:
-                    # Intentar obtener un mensaje con timeout corto
                     msg_data = await asyncio.wait_for(
-                        message_queue.get(),
-                        timeout=POLL_TIMEOUT
+                        queue.get(), timeout=POLL_TIMEOUT
                     )
-                    last_seen["subscriber"] = time.time()
-
-                    # Formato SSE estándar: "data: {...}\n\n"
+                    last_seen[device_id] = time.time()
                     event = f"data: {json.dumps(msg_data)}\n\n"
-                    log.info(f"📤 Enviando a suscriptor: {msg_data.get('payload', '')[:60]}")
+                    log.info(
+                        f"📤 → '{device_id}': '{msg_data.get('payload', '')[:60]}'"
+                    )
                     yield event
 
                 except asyncio.TimeoutError:
-                    # No hay mensajes nuevos → enviar keep-alive
-                    # Los comentarios SSE (líneas con ':') no disparan onmessage
-                    # en el cliente pero sí mantienen el TCP vivo.
-                    elapsed = time.time() - last_seen["subscriber"]
-                    if elapsed >= KEEPALIVE_INTERVAL:
-                        yield ": keep-alive\n\n"
-                        last_seen["subscriber"] = time.time()
-                        log.debug(f"💓 Keep-alive enviado a {client_ip}")
+                    yield ": keep-alive\n\n"
+                    last_seen[device_id] = time.time()
+                    log.debug(f"💓 Keep-alive → '{device_id}'")
 
         except asyncio.CancelledError:
-            log.info(f"🔌 Stream cancelado para {client_ip}")
+            log.info(f"🔌 Stream cancelado para '{device_id}'")
         except Exception as e:
-            log.error(f"❌ Error en stream para {client_ip}: {e}")
+            log.error(f"❌ Error en stream de '{device_id}': {e}")
 
-    # Headers críticos para SSE sobre redes celulares
     headers = {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
-        "X-Accel-Buffering": "no",       # Deshabilita buffer en proxies Nginx
+        "X-Accel-Buffering": "no",
         "Transfer-Encoding": "chunked",
     }
 
@@ -161,28 +148,14 @@ async def subscribe(request: Request):
     )
 
 
-# ─── Endpoint 3: Estado del sistema (diagnóstico) ────────────────────────────
 @app.get("/status")
 async def status():
-    """Endpoint de monitoreo — útil para hacer ping desde SSH y verificar estado."""
     now = time.time()
     return {
         "status": "ok",
-        "queue_size": message_queue.qsize(),
-        "last_publisher_seen_ago_s": round(now - last_seen["publisher"], 1) if last_seen["publisher"] else None,
-        "last_subscriber_seen_ago_s": round(now - last_seen["subscriber"], 1) if last_seen["subscriber"] else None,
+        "active_queues": list(queues.keys()),
+        "queue_sizes": {k: v.qsize() for k, v in queues.items()},
+        "last_seen": {
+            k: round(now - v, 1) for k, v in last_seen.items()
+        },
     }
-
-
-# ─── Punto de entrada ─────────────────────────────────────────────────────────
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=8080,
-        # Timeouts generosos para conexiones SSE de larga duración sobre LTE
-        timeout_keep_alive=120,   # segundos antes de cerrar conexión idle
-        h11_max_incomplete_event_size=16384,
-        log_level="info",
-    )
